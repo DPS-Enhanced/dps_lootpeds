@@ -1,359 +1,307 @@
---[[
-    dps-lootpeds Client
-    State Bag Synced Looting with ox_target
-]]
+-- dps_lootpeds, on a player's game: the Rob option, and what the ped and the player do.
+--
+-- Nothing here decides a payout. This side asks the server to start, plays out the reaction the
+-- server rolled, and says when the bar is done.
 
-local systemEnabled = Config.EnableOnStart
-local isLooting = false
+local OPTION <const> = 'dps_lootpeds_rob'
+local UNARMED <const> = `WEAPON_UNARMED`
+local ANIMAL <const> = 28
+local HANDS_UP <const> = { dict = 'missminuteman_1ig_2', clip = 'handsup_base', flag = 49 }
+---The state value the server puts on a robbed ped.
+local STATE <const> = 'dps_robbed'
+---How long to wait for control of a ped, and for it to turn, in milliseconds.
+local CONTROL_TIMEOUT <const>, TURN_TIME <const> = 1000, 800
+---How far past Config.Distance the player may drift before the robbery is called off, in metres.
+local WATCH_SLACK <const> = 3.0
 
--- ═══════════════════════════════════════════════════════
--- HELPER FUNCTIONS
--- ═══════════════════════════════════════════════════════
+---@type integer? the ped this player is dealing with, from the click until it is over
+local active
+---@type integer? the ped held with its hands up, until it is let go
+local held
+---@type integer? the ped being watched while the bar runs
+local watching
 
----Check if a ped is looted via State Bag
----@param entity number
+---@param text string
+---@param kind 'inform' | 'success' | 'error' | nil
+local function notify(text, kind)
+    lib.notify({ description = text, type = kind or 'inform' })
+end
+
 ---@return boolean
-local function isPedLooted(entity)
-    if not DoesEntityExist(entity) then return true end
+local function isPolice()
+    local job = QBX.PlayerData and QBX.PlayerData.job
+    return job ~= nil and job.type == 'leo'
+end
 
-    if Config.UseStateBags then
-        local state = Entity(entity).state
-        return state.isLooted == true
+---Whether the Rob option shows on a ped. The player's own state is asked first: unarmed, it ends there.
+---@param entity integer
+---@return boolean
+local function canRob(entity)
+    if active then return false end
+
+    local me = cache.ped
+    if GetSelectedPedWeapon(me) == UNARMED or IsPedInAnyVehicle(me, true) then return false end
+    if not Config.PoliceCanRob and isPolice() then return false end
+
+    if IsPedAPlayer(entity) or not IsPedHuman(entity) or GetPedType(entity) == ANIMAL then return false end
+    if IsEntityDead(entity) or IsPedInAnyVehicle(entity, true) or IsEntityAMissionEntity(entity) then return false end
+    if Entity(entity).state[STATE] then return false end
+
+    return not exports.dps_npc:IsManaged(entity)
+end
+
+---The network id of a street ped. A ped that is not networked yet is made so.
+---@param ped integer
+---@return integer? netId nil when the ped could not be networked
+local function networkIdOf(ped)
+    if not NetworkGetEntityIsNetworked(ped) then NetworkRegisterEntityAsNetworked(ped) end
+    if not DoesEntityExist(ped) or not NetworkGetEntityIsNetworked(ped) then return nil end
+
+    local netId = NetworkGetNetworkIdFromEntity(ped)
+    return netId ~= 0 and netId or nil
+end
+
+---Takes network control of the ped, once the server has agreed to the robbery.
+---@param ped integer
+---@return boolean controlled
+local function takeControl(ped)
+    local deadline = GetGameTimer() + CONTROL_TIMEOUT
+    while DoesEntityExist(ped) and not NetworkHasControlOfEntity(ped) and GetGameTimer() < deadline do
+        NetworkRequestControlOfEntity(ped)
+        Wait(50)
     end
 
-    return false
+    return DoesEntityExist(ped) and NetworkHasControlOfEntity(ped)
 end
 
----Check if ped is blacklisted
----@param entity number
----@return boolean
-local function isBlacklisted(entity)
-    if not Config.Restrictions.blacklistedPeds then return false end
+---Street, cross street and zone, as text for the dispatch board.
+---@param coords vector3
+---@return string
+local function locationOf(coords)
+    local streetHash, crossHash = GetStreetNameAtCoord(coords.x, coords.y, coords.z)
+    local text = GetStreetNameFromHashKey(streetHash)
 
-    local model = GetEntityModel(entity)
-    for _, blacklisted in ipairs(Config.Restrictions.blacklistedPeds) do
-        if GetHashKey(blacklisted) == model then
-            return true
-        end
+    if crossHash ~= 0 then
+        text = ('%s / %s'):format(text, GetStreetNameFromHashKey(crossHash))
     end
-    return false
+
+    local zone = GetLabelText(GetNameOfZone(coords.x, coords.y, coords.z))
+    if zone ~= '' and zone ~= 'NULL' then
+        text = ('%s, %s'):format(text, zone)
+    end
+
+    return text
 end
 
----Can player loot this ped?
----@param entity number
----@return boolean
-local function canLootPed(entity)
-    -- Must exist
-    if not DoesEntityExist(entity) then return false end
-
-    -- Must not be player ped
-    if IsPedAPlayer(entity) then return false end
-
-    -- Must be dead
-    if not IsEntityDead(entity) then return false end
-
-    -- Must not be looted (State Bag)
-    if isPedLooted(entity) then return false end
-
-    -- System must be enabled
-    if not systemEnabled then return false end
-
-    -- Must not be blacklisted
-    if isBlacklisted(entity) then return false end
-
-    return true
+---@param ped integer
+local function raiseHands(ped)
+    TaskPlayAnim(ped, HANDS_UP.dict, HANDS_UP.clip, 8.0, -8.0, -1, HANDS_UP.flag, 0.0, false, false, false)
 end
 
--- ═══════════════════════════════════════════════════════
--- LOOTING LOGIC
--- ═══════════════════════════════════════════════════════
+---The ped turns to the player with its hands up, and is frozen once it has turned.
+---@param ped integer
+local function surrender(ped)
+    lib.requestAnimDict(HANDS_UP.dict)
 
----Attempt to loot a dead ped
----@param entity number
-local function lootPed(entity)
-    if isLooting then return end
-    if not canLootPed(entity) then
-        if isPedLooted(entity) then
-            Bridge.Notify('Already Looted', 'This body has already been searched', 'warning')
+    ClearPedTasks(ped)
+    SetBlockingOfNonTemporaryEvents(ped, true)
+    TaskTurnPedToFaceEntity(ped, cache.ped, TURN_TIME)
+    raiseHands(ped)
+
+    SetTimeout(TURN_TIME, function()
+        if held == ped and DoesEntityExist(ped) then FreezeEntityPosition(ped, true) end
+    end)
+end
+
+---The player points a firearm at the ped, or faces it with anything else.
+---@param ped integer
+local function aimAt(ped)
+    local me = cache.ped
+
+    if IsPedArmed(me, 4) then
+        TaskAimGunAtEntity(me, ped, -1, false)
+    else
+        TaskTurnPedToFaceEntity(me, ped, TURN_TIME)
+    end
+end
+
+---@param ped integer
+local function runAway(ped)
+    if not DoesEntityExist(ped) or IsEntityDead(ped) then return end
+
+    TaskSmartFleePed(ped, cache.ped, 150.0, -1, false, false)
+    SetPedKeepTask(ped, true)
+end
+
+---@param ped integer
+local function attack(ped)
+    if not DoesEntityExist(ped) or IsEntityDead(ped) then return end
+
+    local weapons = Config.FightWeapons
+    if #weapons > 0 then
+        GiveWeaponToPed(ped, joaat(weapons[math.random(#weapons)]), 1, false, true)
+    end
+
+    SetPedFleeAttributes(ped, 0, false)
+    SetPedCombatAttributes(ped, 46, true)
+    TaskCombatPed(ped, cache.ped, 0, 16)
+    SetPedKeepTask(ped, true)
+end
+
+---Lets the ped and the player go. Runs on every way out of a hold-up.
+---@param ped integer
+---@param flee boolean true to send the ped running
+local function release(ped, flee)
+    held = nil
+    watching = nil
+
+    ClearPedTasks(cache.ped)
+    RemoveAnimDict(HANDS_UP.dict)
+
+    if not DoesEntityExist(ped) then return end
+
+    FreezeEntityPosition(ped, false)
+    SetBlockingOfNonTemporaryEvents(ped, false)
+
+    if IsEntityDead(ped) then return end
+
+    ClearPedTasks(ped)
+    if flee then runAway(ped) end
+end
+
+---@param ped integer
+---@return boolean lost true when the hold-up cannot go on
+local function lost(ped)
+    if not DoesEntityExist(ped) or IsEntityDead(ped) then return true end
+
+    local me = cache.ped
+    if GetSelectedPedWeapon(me) == UNARMED then return true end
+
+    return #(GetEntityCoords(me) - GetEntityCoords(ped)) > Config.Distance + WATCH_SLACK
+end
+
+---Calls the bar off when the hold-up is lost, and keeps the ped's hands up. Runs only while the bar does.
+---@param ped integer
+local function watch(ped)
+    CreateThread(function()
+        while watching == ped do
+            if lost(ped) then
+                if lib.progressActive() then lib.cancelProgress() end
+            elseif not NetworkHasControlOfEntity(ped) then
+                NetworkRequestControlOfEntity(ped)
+            elseif not IsEntityPlayingAnim(ped, HANDS_UP.dict, HANDS_UP.clip, 3) then
+                raiseHands(ped)
+            end
+
+            Wait(250)
         end
+    end)
+end
+
+---@param ped integer
+---@param netId integer
+local function holdUp(ped, netId)
+    if not DoesEntityExist(ped) then
+        TriggerServerEvent('dps_lootpeds:cancel')
         return
     end
 
-    -- Check restrictions via server
-    local canLoot, reason = lib.callback.await('dps-lootpeds:server:canLoot', false)
-    if not canLoot then
-        if reason == 'job_restricted' then
-            Bridge.Notify('Restricted', 'You cannot loot bodies', 'error')
-        elseif reason == 'need_item' then
-            Bridge.Notify('Missing Item', 'You need a ' .. Config.Restrictions.requiredItem, 'error')
-        end
-        return
-    end
+    held = ped
+    watching = ped
+    surrender(ped)
+    aimAt(ped)
+    watch(ped)
 
-    isLooting = true
-
-    -- Progress bar
-    local success = lib.progressCircle({
-        duration = Config.Animation.duration,
-        position = 'bottom',
-        label = 'Searching body...',
+    local done = lib.progressBar({
+        duration = Config.Duration * 1000,
+        label = 'Robbing',
         useWhileDead = false,
-        canCancel = Config.Animation.canCancel,
-        disable = Config.Animation.disable,
-        anim = {
-            dict = Config.Animation.dict,
-            clip = Config.Animation.clip
-        }
+        canCancel = true,
+        disable = { move = true, combat = true, car = true },
     })
 
-    isLooting = false
+    watching = nil
 
-    if success then
-        -- Get ped network ID and model for server
-        local netId = PedToNet(entity)
-        -- The server works out what kind of ped it is by itself
-        TriggerServerEvent('dps-lootpeds:server:loot', netId)
+    if not done then
+        TriggerServerEvent('dps_lootpeds:cancel')
+        release(ped, false)
+        return
+    end
+
+    -- An answer that never comes must not leave the ped frozen.
+    local ok, amount, reason = pcall(lib.callback.await, 'dps_lootpeds:finish', false, netId)
+    release(ped, true)
+
+    if ok and amount then
+        notify(('You took $%d'):format(amount), 'success')
     else
-        Bridge.Notify('Cancelled', 'You stopped searching', 'inform')
+        notify(ok and reason or 'They got away', 'error')
     end
 end
 
--- ═══════════════════════════════════════════════════════
--- TARGET SYSTEM
--- ═══════════════════════════════════════════════════════
+---@param ped integer
+local function rob(ped)
+    local netId = networkIdOf(ped)
+    if not netId then return notify('They got away', 'error') end
 
-local unloadTargetSystem   -- forward declaration
-local indicatorRunning = false
+    local reaction, reason = lib.callback.await('dps_lootpeds:start', false, netId, locationOf(GetEntityCoords(ped)))
 
-local function loadTargetSystem()
-    if not Config.UseTarget then return end
-
-    -- both onResourceStart and OnPlayerLoaded call this; drop any prior
-    -- registration so ox_target does not warn about replacing the option
-    unloadTargetSystem()
-
-    if Config.UseAllPeds then
-        -- Use global ped interaction (any dead NPC)
-        exports.ox_target:addGlobalPed({
-            {
-                name = 'dps_loot_ped',
-                icon = 'fas fa-hand-holding',
-                label = 'Search Body',
-                distance = Config.InteractionDistance,
-                onSelect = function(data)
-                    lootPed(data.entity)
-                end,
-                canInteract = function(entity, distance, coords, name, bone)
-                    return canLootPed(entity)
-                end
-            }
-        })
-    else
-        -- Use specific ped models
-        if Config.PedModels and #Config.PedModels > 0 then
-            exports.ox_target:addModel(Config.PedModels, {
-                {
-                    name = 'dps_loot_ped_model',
-                    icon = 'fas fa-hand-holding',
-                    label = 'Search Body',
-                    distance = Config.InteractionDistance,
-                    onSelect = function(data)
-                        lootPed(data.entity)
-                    end,
-                    canInteract = function(entity)
-                        return canLootPed(entity)
-                    end
-                }
-            })
-        end
+    if reaction and not takeControl(ped) then
+        TriggerServerEvent('dps_lootpeds:cancel')
+        return notify('They got away', 'error')
     end
 
-    Bridge.Debug('Target system loaded')
-end
-
-function unloadTargetSystem()
-    if not Config.UseTarget then return end
-
-    if Config.UseAllPeds then
-        exports.ox_target:removeGlobalPed('dps_loot_ped')
-    else
-        if Config.PedModels and #Config.PedModels > 0 then
-            exports.ox_target:removeModel(Config.PedModels, 'dps_loot_ped_model')
-        end
+    if reaction == 'surrender' then
+        holdUp(ped, netId)
+    elseif reaction == 'flee' then
+        runAway(ped)
+        notify('They ran')
+    elseif reaction == 'fight' then
+        attack(ped)
+        notify('They are fighting back', 'error')
+    elseif reason then
+        notify(reason, 'error')
     end
 end
 
--- ═══════════════════════════════════════════════════════
--- VISUAL INDICATOR FOR LOOTED BODIES
--- ═══════════════════════════════════════════════════════
+---One robbery at a time, and whatever goes wrong the ped is let go and the option comes back.
+---@param ped integer
+local function choose(ped)
+    if active or not canRob(ped) then return end
+    active = ped
 
--- Cached coords of nearby looted bodies. Refreshed on a throttle (world ped
--- enumeration is expensive); drawn per-frame (DrawText is cheap). Keeping these
--- separate is what stops the indicator from scanning every ped every frame.
-local nearbyLootedBodies = {}
+    local ok, err = pcall(rob, ped)
+    active = nil
+    if ok then return end
 
-local function drawLootedIndicator()
-    if not Config.UseStateBags then return end
-    if indicatorRunning then return end   -- threads below never exit; spawn once
-    indicatorRunning = true
-
-    -- Scanner: rebuild the nearby-looted list a few times a second, not per-frame.
-    CreateThread(function()
-        while true do
-            local found = {}
-            local playerCoords = GetEntityCoords(PlayerPedId())
-
-            for ped in EnumeratePeds() do
-                if DoesEntityExist(ped) and not IsPedAPlayer(ped) and IsEntityDead(ped) then
-                    local pedCoords = GetEntityCoords(ped)
-                    if #(playerCoords - pedCoords) < 12.0 and Entity(ped).state.isLooted then
-                        found[#found + 1] = pedCoords
-                    end
-                end
-            end
-
-            nearbyLootedBodies = found
-            Wait(750)
-        end
-    end)
-
-    -- Renderer: draw the cached bodies each frame, and only spin per-frame while
-    -- there is actually something to draw.
-    CreateThread(function()
-        while true do
-            local count = #nearbyLootedBodies
-            if count > 0 then
-                for i = 1, count do
-                    local c = nearbyLootedBodies[i]
-                    local onScreen, x, y = World3dToScreen2d(c.x, c.y, c.z + 0.5)
-                    if onScreen then
-                        SetTextScale(0.3, 0.3)
-                        SetTextFont(4)
-                        SetTextColour(200, 200, 200, 180)
-                        SetTextOutline()
-                        SetTextCentre(true)
-                        SetTextEntry('STRING')
-                        AddTextComponentString('~c~[SEARCHED]')
-                        DrawText(x, y)
-                    end
-                end
-                Wait(0)
-            else
-                Wait(500)
-            end
-        end
-    end)
+    TriggerServerEvent('dps_lootpeds:cancel')
+    if held then release(held, false) end
+    lib.print.error(err)
 end
 
--- Ped enumeration helper (for visual indicator)
-function EnumeratePeds()
-    return coroutine.wrap(function()
-        local handle, ped = FindFirstPed()
-        local success
+exports.ox_target:addGlobalPed({
+    {
+        name = OPTION,
+        label = 'Rob',
+        icon = 'fa-solid fa-sack-dollar',
+        distance = Config.Distance,
+        canInteract = function(entity)
+            return canRob(entity)
+        end,
+        onSelect = function(data)
+            choose(data.entity)
+        end,
+    },
+})
 
-        repeat
-            coroutine.yield(ped)
-            success, ped = FindNextPed(handle)
-        until not success
+AddEventHandler('onResourceStop', function(resource)
+    if resource ~= GetCurrentResourceName() then return end
 
-        EndFindPed(handle)
-    end)
-end
+    exports.ox_target:removeGlobalPed(OPTION)
 
--- ═══════════════════════════════════════════════════════
--- SERVER CALLBACKS (Client-side)
--- ═══════════════════════════════════════════════════════
+    local ped = held
+    if not ped then return end
 
-lib.callback.register('dps-lootpeds:client:getCoords', function()
-    return GetEntityCoords(PlayerPedId())
-end)
-
--- ═══════════════════════════════════════════════════════
--- EVENTS
--- ═══════════════════════════════════════════════════════
-
----Delete ped from game
-RegisterNetEvent('dps-lootpeds:client:deletePed', function(netId)
-    if not Config.DeletePedsWhenLooted then return end
-    if not netId or netId <= 0 then return end
-
-    local entity = NetToPed(netId)
-    if DoesEntityExist(entity) and not IsPedAPlayer(entity) then
-        -- Request network control
-        local timeout = 0
-        while not NetworkHasControlOfEntity(entity) and timeout < 20 do
-            NetworkRequestControlOfEntity(entity)
-            Wait(100)
-            timeout = timeout + 1
-        end
-
-        if NetworkHasControlOfEntity(entity) then
-            DeletePed(entity)
-            DeleteEntity(entity)
-        end
-    end
-end)
-
----Enable system
-RegisterNetEvent('dps-lootpeds:client:enable', function()
-    systemEnabled = true
-    Bridge.Debug('System enabled')
-end)
-
----Disable system
-RegisterNetEvent('dps-lootpeds:client:disable', function()
-    systemEnabled = false
-    Bridge.Debug('System disabled')
-end)
-
--- ═══════════════════════════════════════════════════════
--- INITIALIZATION
--- ═══════════════════════════════════════════════════════
-
--- Player loaded
-RegisterNetEvent('dps-lootpeds:client:playerLoaded', function()
-    loadTargetSystem()
-    drawLootedIndicator()
-end)
-
--- QB/QBX event
-AddEventHandler('QBCore:Client:OnPlayerLoaded', function()
-    TriggerEvent('dps-lootpeds:client:playerLoaded')
-end)
-
--- ESX event
-AddEventHandler('esx:playerLoaded', function()
-    TriggerEvent('dps-lootpeds:client:playerLoaded')
-end)
-
--- Resource start
-AddEventHandler('onResourceStart', function(resourceName)
-    if GetCurrentResourceName() ~= resourceName then return end
-
-    -- Delay to ensure bridge is loaded
-    Wait(1000)
-    loadTargetSystem()
-    drawLootedIndicator()
-end)
-
--- Resource stop
-AddEventHandler('onResourceStop', function(resourceName)
-    if GetCurrentResourceName() ~= resourceName then return end
-    unloadTargetSystem()
-end)
-
--- ═══════════════════════════════════════════════════════
--- EXPORTS
--- ═══════════════════════════════════════════════════════
-
-exports('IsSystemEnabled', function()
-    return systemEnabled
-end)
-
-exports('IsPedLooted', function(entity)
-    return isPedLooted(entity)
-end)
-
-exports('LootPed', function(entity)
-    lootPed(entity)
+    if lib.progressActive() then lib.cancelProgress() end
+    release(ped, false)
 end)

@@ -1,56 +1,31 @@
---[[
-    dps-lootpeds - State Bag Synced Ped Looting
-    Framework: QB/QBX/ESX
-    Original: MaDHouSe (mh-lootpeds)
-    Enhanced: @daemonAlex
-
-    Features:
-    - State Bag sync (no body deletion required)
-    - Model-specific loot tables
-    - Framework agnostic (QB/QBX/ESX)
-    - Inventory agnostic (ox/qs/qb)
-    - Optional police/evidence integration
-]]
-
 fx_version 'cerulean'
-game 'gta5'
+games { 'gta5', 'gta5enhanced' }
 lua54 'yes'
 
-name 'dps-lootpeds'
-author 'DPS Development (Original: MaDHouSe)'
-description 'State Bag synced ped looting with model-specific loot tables'
-version '3.1.1'
-
-ox_lib 'locale'
+name 'dps_lootpeds'
+author 'DPS'
+description 'Armed robbery of street NPCs: draw a weapon, hold a ped up and take their cash, with a chance of a police call.'
+version '4.0.0'
+license 'GPL-3.0'
 
 shared_scripts {
     '@ox_lib/init.lua',
-    'shared/config.lua',
-    'bridge/init.lua',
+    'config.lua',
 }
 
 client_scripts {
-    'bridge/client.lua',
+    '@qbx_core/modules/playerdata.lua',
     'client/main.lua',
 }
 
 server_scripts {
-    '@oxmysql/lib/MySQL.lua',
-    'bridge/server.lua',
-    'data/pedmodels.lua',
     'server/main.lua',
-}
-
-files {
-    'locales/*.json',
 }
 
 dependencies {
     'ox_lib',
     'ox_target',
-}
-
-provides {
-    'dps-lootpeds',
-    'mh-lootpeds', -- Backwards compatibility
+    'ox_inventory',
+    'qbx_core',
+    'dps_npc',
 }
