@@ -4,7 +4,7 @@
 
 Armed robbery of street NPCs, for Qbox servers on FiveM for GTAV Enhanced.
 
-**Status:** Not yet on the server.
+**Status:** Starts clean. Not yet tested in game.
 
 ## What it does
 

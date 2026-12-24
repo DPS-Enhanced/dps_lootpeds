@@ -179,8 +179,8 @@ end
 local function cleanLocation(text)
     if type(text) ~= 'string' then return nil end
 
-    local clean = text:gsub('%c', ' '):sub(1, 60)
-    return clean:find('%w') and clean or nil
+    if #text > 60 or text:find("[^%w /,.'%-]") then return nil end
+    return text:find('%a') and text or nil
 end
 
 ---@param ped integer
