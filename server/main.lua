@@ -1,515 +1,340 @@
---[[
-    dps-lootpeds Server
-    State Bag Synced Looting with Model-Specific Loot Tables
-]]
+-- dps_lootpeds, server side: who may rob which ped, and what it pays.
+--
+-- A player's game asks to start and says when the bar is done. Everything that decides the
+-- outcome is read here: the weapon, both positions, the time, the ped. The cash amount is rolled
+-- here at the start and never comes from a player's game.
 
-local systemEnabled = Config.EnableOnStart
+---A robbery cancelled sooner than this, in milliseconds, leaves the ped robbable.
+local GRACE <const> = 3000
+---Slack on Config.Distance, in metres, at the start and at the finish.
+local START_SLACK <const>, FINISH_SLACK <const> = 2.0, 4.0
+---A ped at or under this health counts as dead.
+local DEAD_HEALTH <const> = 101
+---How long a robbery nobody finished or cancelled stays open, in seconds past Config.Duration.
+local STALE_AFTER <const> = 30
+---The state value every player's game reads to hide the option.
+local STATE <const> = 'dps_robbed'
+local REACTIONS <const> = { 'surrender', 'flee', 'fight' }
 
--- ═══════════════════════════════════════════════════════
--- HELPER FUNCTIONS
--- ═══════════════════════════════════════════════════════
+---@type table<integer, { netId: integer, ped: integer, startedAt: integer, amount: integer }> player -> robbery in progress
+local pending = {}
+---@type table<integer, boolean> player -> a start request is being checked
+local starting = {}
+---@type table<integer, integer> player -> game timer at which they may rob again
+local cooldownUntil = {}
+---@type table<integer, { entity: integer, robbed: boolean, alerted: boolean, heldBy: integer? }> network id -> what happened to that ped
+local marks = {}
+---@type table<integer, integer> entity -> network id
+local netIdOf = {}
 
----Roll a percentage chance
----@param chance number 0-100
+---@param src integer
+---@return boolean armed true when the player has an inventory weapon in hand
+local function armed(src)
+    local ok, weapon = pcall(function() return exports.ox_inventory:GetCurrentWeapon(src) end)
+    return ok and type(weapon) == 'table' and type(weapon.name) == 'string'
+end
+
+---@param ped integer
 ---@return boolean
-local function rollChance(chance)
-    return math.random(1, 100) <= chance
+local function onFoot(ped)
+    return GetVehiclePedIsIn(ped, false) == 0
 end
 
----Get random value between min and max
----@param min number
----@param max number
----@return number
-local function getRandomAmount(min, max)
-    if min == max then return min end
-    return math.random(min, max)
-end
-
--- The server's own answer to "what kind of ped is this": model hash -> category, built once from the game's ped
--- names (data/pedmodels.lua). The longest matching pattern wins, so the result never depends on table order.
-local categoryByHash = {}
-do
-    local flat = {}
-    for categoryName, categoryData in pairs(Config.PedCategories) do
-        for _, pattern in ipairs(categoryData.patterns or {}) do
-            flat[#flat + 1] = { pattern = pattern, category = categoryName }
-        end
-    end
-    table.sort(flat, function(a, b)
-        if #a.pattern ~= #b.pattern then return #a.pattern > #b.pattern end
-        return a.pattern < b.pattern
-    end)
-    for _, name in ipairs(PedModelNames or {}) do
-        for _, f in ipairs(flat) do
-            if string.find(name, f.pattern, 1, true) then categoryByHash[joaat(name)] = f.category break end
-        end
-    end
-end
-
-local function categoryOfPed(ped)
-    return categoryByHash[GetEntityModel(ped)] or 'default'
-end
-
-local blacklistHash = {}
-for _, name in ipairs(Config.Restrictions.blacklistedPeds or {}) do blacklistHash[joaat(name)] = true end
-
----Get loot table for a category
----@param category string
----@return table
-local function getLootTable(category)
-    return Config.PedCategories[category] or Config.PedCategories.default
-end
-
--- ═══════════════════════════════════════════════════════
--- LOOT GENERATION
--- ═══════════════════════════════════════════════════════
-
----Generate and give loot to player
----@param source number
----Light loot: is this entry small enough to come off a body? (Config.Light)
----@param name string
+---@param ped integer
 ---@return boolean
-local function isSmallItem(name)
-    local light = Config.Light
-    local lower = name:lower()
+local function alive(ped)
+    return GetEntityHealth(ped) > DEAD_HEALTH
+end
 
-    if not light.allowWeapons and lower:sub(1, 7) == 'weapon_' then return false end
-    if not light.allowAmmo and lower:find('ammo', 1, true) then return false end
+---@param src integer
+---@param ped integer
+---@param slack number
+---@return boolean near true when the player stands within reach of the ped, by the server's own positions
+local function near(src, ped, slack)
+    local me = GetPlayerPed(src)
+    if not me or me == 0 then return false end
 
-    -- the weight comes from the inventory's own item list; an item it does not know is skipped
-    if GetResourceState('ox_inventory') == 'started' then
-        local ok, item = pcall(function() return exports.ox_inventory:Items(name) end)
-        if not ok or type(item) ~= 'table' then return false end
-        return (item.weight or 0) <= (light.maxWeight or 500)
+    return #(GetEntityCoords(me) - GetEntityCoords(ped)) <= Config.Distance + slack
+end
+
+---The ped behind a network id, when it is a real ped and not a player.
+---@param value any
+---@param wait boolean true to give a ped that was networked a moment ago time to arrive
+---@return integer? ped
+---@return integer? netId
+local function pedOf(value, wait)
+    local netId = type(value) == 'number' and math.tointeger(value) or nil
+    if not netId or netId <= 0 then return nil end
+
+    local ped = NetworkGetEntityFromNetworkId(netId)
+    for _ = 1, wait and 10 or 0 do
+        if ped and ped ~= 0 and DoesEntityExist(ped) then break end
+        Wait(50)
+        ped = NetworkGetEntityFromNetworkId(netId)
+    end
+
+    if not ped or ped == 0 or not DoesEntityExist(ped) then return nil end
+    if GetEntityType(ped) ~= 1 or IsPedAPlayer(ped) then return nil end
+
+    return ped, netId
+end
+
+---A ped another script spawned or registered is not a street ped.
+---@param ped integer
+---@param netId integer
+---@return boolean
+local function streetPed(ped, netId)
+    local population = GetEntityPopulationType(ped)
+    if population == 6 or population == 7 then return false end
+
+    local ok, managed = pcall(function() return exports.dps_npc:IsManaged(netId) end)
+    return ok and not managed
+end
+
+---The mark for a ped, when it was made for that same ped. The game hands a network id out again.
+---@param netId integer
+---@param ped integer
+local function markFor(netId, ped)
+    local mark = marks[netId]
+    return mark and mark.entity == ped and mark or nil
+end
+
+---@param netId integer
+---@param ped integer
+local function makeMark(netId, ped)
+    local mark = markFor(netId, ped)
+    if mark then return mark end
+
+    if marks[netId] then netIdOf[marks[netId].entity] = nil end
+
+    mark = { entity = ped, robbed = false, alerted = false }
+    marks[netId] = mark
+    netIdOf[ped] = netId
+    return mark
+end
+
+local function setRobbed(mark)
+    mark.robbed = true
+    mark.heldBy = nil
+
+    if DoesEntityExist(mark.entity) then
+        Entity(mark.entity).state:set(STATE, true, true)
+    end
+end
+
+---Ends a player's robbery with no payout.
+---@param src integer
+---@param robbed boolean? true to mark the ped robbed whatever the time
+local function close(src, robbed)
+    local job = pending[src]
+    if not job then return end
+
+    pending[src] = nil
+
+    local mark = markFor(job.netId, job.ped)
+    if not mark then return end
+
+    mark.heldBy = nil
+    if robbed or GetGameTimer() - job.startedAt >= GRACE then setRobbed(mark) end
+end
+
+---@param src integer
+---@return boolean busy true when the player has a robbery that is still open
+local function robbing(src)
+    local job = pending[src]
+    if not job then return false end
+
+    if GetGameTimer() - job.startedAt > (Config.Duration + STALE_AFTER) * 1000 then
+        close(src)
+        return false
     end
 
     return true
 end
 
----Light loot: one or two small items from a table, picked by their own chances.
----@param entries table[]
----@return table[]
-local function pickLightLoot(entries)
-    local light = Config.Light
-    local pool, total = {}, 0
-
-    for _, entry in ipairs(entries) do
-        if (entry.chance or 0) > 0 and isSmallItem(entry.item) then
-            pool[#pool + 1] = entry
-            total = total + entry.chance
-        end
-    end
-
-    local want = math.min(#pool, math.random(light.minItems or 1, light.maxItems or 2))
-    local picked = {}
-
-    for _ = 1, want do
-        if #pool == 0 then break end
-
-        local roll, running = math.random() * total, 0
-
-        for i, entry in ipairs(pool) do
-            running = running + entry.chance
-
-            if roll <= running then
-                picked[#picked + 1] = entry
-
-                -- a table can list one item twice: drop every entry for it, so the two differ
-                for j = #pool, 1, -1 do
-                    if pool[j].item == entry.item then
-                        total = total - pool[j].chance
-                        table.remove(pool, j)
-                    end
-                end
-
-                break
-            end
-        end
-    end
-
-    return picked
+---@return integer count officers on duty
+local function policeOnDuty()
+    local ok, count = pcall(function() return exports.qbx_core:GetDutyCountType('leo') end)
+    return ok and tonumber(count) or 0
 end
 
----@param category string
----@param netId number
-local function generateLoot(source, category, netId)
-    local player = Bridge.GetPlayer(source)
-    if not player then return end
+---@return string reaction one of REACTIONS, picked by the weights in Config.Reactions
+local function rollReaction()
+    local total = 0
+    for i = 1, #REACTIONS do total += math.max(0, tonumber(Config.Reactions[REACTIONS[i]]) or 0) end
+    if total <= 0 then return 'surrender' end
 
-    local lootGiven = false
-    local lootTable = getLootTable(category)
-
-    Bridge.Debug('Generating loot for category:', category)
-
-    -- Mark ped as looted via State Bag (synced to all clients)
-    if Config.UseStateBags and netId and netId > 0 then
-        local ped = NetworkGetEntityFromNetworkId(netId)
-        if DoesEntityExist(ped) then
-            Entity(ped).state:set('isLooted', true, true)
-            Entity(ped).state:set('lootedBy', Bridge.GetPlayerIdentifier(source), false)   -- server only: who is not for other players
-            Entity(ped).state:set('lootedAt', os.time(), false)
-        end
+    local roll = math.random() * total
+    for i = 1, #REACTIONS do
+        roll -= math.max(0, tonumber(Config.Reactions[REACTIONS[i]]) or 0)
+        if roll <= 0 then return REACTIONS[i] end
     end
 
-    -- Delete ped if configured
-    if Config.DeletePedsWhenLooted then
-        TriggerClientEvent('dps-lootpeds:client:deletePed', -1, netId)
-    end
-
-    -- CASH LOOT
-    local light = Config.Light and Config.Light.enabled and Config.Light or nil
-
-    if lootTable.cash and not (light and light.cash == false) and rollChance(lootTable.cash.chance) then
-        local cashAmount = getRandomAmount(lootTable.cash.min, lootTable.cash.max)
-
-        if Config.Cash.Dirty then
-            -- Give dirty money as item
-            if Bridge.AddItem(source, Config.Cash.DirtyItem, cashAmount) then
-                Bridge.Notify(source, 'Found Cash', 'Found $' .. cashAmount .. ' (dirty)', 'success')
-                lootGiven = true
-            end
-        else
-            -- Give clean money
-            if Bridge.AddMoney(source, Config.Cash.Type, cashAmount, 'ped-looting') then
-                Bridge.Notify(source, 'Found Cash', 'Found $' .. cashAmount, 'success')
-                lootGiven = true
-            end
-        end
-    end
-
-    -- ITEM LOOT
-    if lootTable.loot then
-        local entries = light and pickLightLoot(lootTable.loot) or lootTable.loot
-
-        for _, lootEntry in ipairs(entries) do
-            if light or rollChance(lootEntry.chance) then
-                local amount = 1
-                if lootEntry.amount then
-                    amount = getRandomAmount(lootEntry.amount[1], lootEntry.amount[2])
-                end
-                if light then amount = math.min(amount, light.maxAmount or 1) end
-
-                if Bridge.AddItem(source, lootEntry.item, amount) then
-                    Bridge.Notify(source, 'Found Item', 'Found ' .. lootEntry.item .. ' x' .. amount, 'success')
-                    lootGiven = true
-                end
-            end
-        end
-    end
-
-    -- No loot found
-    if not lootGiven then
-        Bridge.Notify(source, 'No Loot', 'Found nothing valuable', 'inform')
-    end
-
-    -- Police alert (if configured)
-    if Config.PoliceIntegration.enabled and Config.PoliceIntegration.alertOnLoot then
-        TriggerPoliceAlert(source, netId)
-    end
-
-    -- Evidence system (if configured)
-    if Config.Evidence.enabled then
-        LeaveEvidence(source, netId)
-    end
-
-    Bridge.Debug('Loot generated for player:', source, 'Category:', category, 'Items given:', lootGiven)
+    return 'surrender'
 end
 
--- ═══════════════════════════════════════════════════════
--- POLICE INTEGRATION
--- ═══════════════════════════════════════════════════════
+---Street and zone as a player's game named them. Display text only.
+---@param text any
+---@return string?
+local function cleanLocation(text)
+    if type(text) ~= 'string' then return nil end
 
----Count online police
----@return number
-local function getOnlinePolice()
-    local count = 0
-    for _, playerId in ipairs(GetPlayers()) do
-        local src = tonumber(playerId)
-        if Bridge.HasJob(src, Config.PoliceIntegration.policeJobs) then
-            count = count + 1
-        end
-    end
-    return count
+    if #text > 60 or text:find("[^%w /,.'%-]") then return nil end
+    return text:find('%a') and text or nil
 end
 
----Trigger police alert for looting
----@param source number
----@param netId number
-function TriggerPoliceAlert(source, netId)
-    if not Config.PoliceIntegration.enabled then return end
+---@param ped integer
+---@param location any
+local function alert(ped, location)
+    if not DoesEntityExist(ped) then return end
+    if math.random(100) > Config.AlertChance then return end
 
-    -- Check minimum police online
-    if getOnlinePolice() < Config.PoliceIntegration.minPoliceOnline then return end
-
-    -- Roll for alert chance
-    if not rollChance(Config.PoliceIntegration.alertChance) then return end
-
-    -- Get player coords via client callback
-    lib.callback('dps-lootpeds:client:getCoords', source, function(coords)
-        if not coords then return end
-
-        -- Prefer wasabi_mdt (the MDT/dispatch this server runs)
-        local function notifyPoliceDirect()
-            for _, playerId in ipairs(GetPlayers()) do
-                local src = tonumber(playerId)
-                if Bridge.HasJob(src, Config.PoliceIntegration.policeJobs) then
-                    Bridge.Notify(src, '10-31 Report', 'Suspicious activity reported - possible body looting', 'inform', 10000)
-                end
-            end
-        end
-
-        if GetResourceState('wasabi_mdt') == 'started' then
-            local ok = pcall(function()
-                exports['wasabi_mdt']:CreateDispatch({
-                    type = 'disturbance',
-                    title = '10-31 - Body Looting',
-                    description = 'Suspicious activity - someone is looting a dead body',
-                    code = '10-31',
-                    location = 'Reported area',
-                    coords = { x = coords.x, y = coords.y, z = coords.z },
-                    priority = 1,
-                    senderName = 'Anonymous',
-                })
-            end)
-            -- if the MDT export errored, don't leave police with no alert
-            if not ok then notifyPoliceDirect() end
-        elseif Bridge.Resources.dispatch then
-            TriggerEvent('qs-dispatch:server:CreateDispatchCall', {
-                job = 'police',
-                callLocation = coords,
-                callCode = { code = '10-31', flash = false },
-                message = 'Body Looting',
-                description = 'Suspicious activity - someone is looting a dead body',
-                units = {},
-                time = 10,
-                blip = {
-                    sprite = 161,
-                    scale = 1.0,
-                    colour = 1,
-                    flashes = false,
-                    text = 'Body Looting',
-                    time = 120
-                }
-            })
-        else
-            -- Fallback: notify police directly
-            for _, playerId in ipairs(GetPlayers()) do
-                local src = tonumber(playerId)
-                if Bridge.HasJob(src, Config.PoliceIntegration.policeJobs) then
-                    Bridge.Notify(src, '10-31 Report', 'Suspicious activity reported - possible body looting', 'inform', 10000)
-                end
-            end
-        end
+    pcall(function()
+        exports.dps_npc:Alert({
+            coords = GetEntityCoords(ped),
+            code = '10-31',
+            type = 'Armed robbery',
+            priority = 2,
+            location = cleanLocation(location),
+        })
     end)
 end
 
--- ═══════════════════════════════════════════════════════
--- EVIDENCE SYSTEM
--- ═══════════════════════════════════════════════════════
+---@param src integer
+---@param netId any
+---@param location any
+---@return string|false reaction false when the robbery may not start
+---@return string? reason what to tell the player
+local function start(src, netId, location)
+    local player = exports.qbx_core:GetPlayer(src)
+    if not player then return false end
 
----Leave evidence when looting
----@param source number
----@param netId number
-function LeaveEvidence(source, netId)
-    if not Config.Evidence.enabled then return end
-    if not Bridge.Resources.evidence then return end
+    if robbing(src) then return false, 'You are already robbing someone' end
 
-    lib.callback('dps-lootpeds:client:getCoords', source, function(coords)
-        if not coords then return end
+    local job = player.PlayerData.job
+    if not Config.PoliceCanRob and job and job.type == 'leo' then return false, 'Police cannot rob people' end
 
-        -- Try ps-evidence
-        if Config.Evidence.fingerprints then
-            TriggerEvent('ps-evidence:server:CreateFingerprint', source, coords)
-        end
-    end)
+    local wait = (cooldownUntil[src] or 0) - GetGameTimer()
+    if wait > 0 then return false, ('Wait %d seconds'):format(math.ceil(wait / 1000)) end
+
+    if Config.MinPolice > 0 and policeOnDuty() < Config.MinPolice then return false, 'Not enough police in the city' end
+
+    local me = GetPlayerPed(src)
+    if not me or me == 0 or not onFoot(me) then return false end
+    if not armed(src) then return false, 'You need a weapon in your hand' end
+
+    local ped, id = pedOf(netId, true)
+    if not ped then return false, 'They got away' end
+    if not streetPed(ped, id) or not alive(ped) or not onFoot(ped) then return false, 'You cannot rob them' end
+    if not near(src, ped, START_SLACK) then return false, 'You are too far away' end
+
+    local mark = markFor(id, ped)
+    if mark and mark.robbed then return false, 'They have nothing left' end
+    if mark and mark.heldBy and mark.heldBy ~= src and robbing(mark.heldBy) then
+        return false, 'Someone else is robbing them'
+    end
+
+    -- The checks above can wait for the ped to arrive, so this one is asked again.
+    if pending[src] then return false, 'You are already robbing someone' end
+
+    mark = makeMark(id, ped)
+
+    if not mark.alerted then
+        mark.alerted = true
+        CreateThread(function() alert(ped, location) end)
+    end
+
+    local reaction = rollReaction()
+    if reaction ~= 'surrender' then
+        setRobbed(mark)
+        return reaction
+    end
+
+    mark.heldBy = src
+    pending[src] = {
+        netId = id,
+        ped = ped,
+        startedAt = GetGameTimer(),
+        amount = math.random(Config.Cash.min, Config.Cash.max),
+    }
+
+    return reaction
 end
 
--- ═══════════════════════════════════════════════════════
--- SERVER CALLBACKS
--- ═══════════════════════════════════════════════════════
+lib.callback.register('dps_lootpeds:start', function(src, netId, location)
+    if starting[src] then return false end
+    starting[src] = true
 
--- Check if ped is looted (State Bag verification)
-lib.callback.register('dps-lootpeds:server:isPedLooted', function(source, netId)
-    if not netId or netId <= 0 then return true end
+    local ok, reaction, reason = pcall(start, src, netId, location)
+    starting[src] = nil
 
-    local ped = NetworkGetEntityFromNetworkId(netId)
-    if not DoesEntityExist(ped) then return true end
-
-    local state = Entity(ped).state
-    return state.isLooted == true
+    if not ok then
+        lib.print.error(reaction)
+        return false
+    end
+    return reaction, reason
 end)
 
--- Check restrictions before looting
-local function allowedToLoot(source)
-    if Config.Restrictions.jobRestricted and not Bridge.HasJob(source, Config.Restrictions.allowedJobs) then
-        return false, 'job_restricted'
-    end
-    if Config.Restrictions.requireItem and not Bridge.HasItem(source, Config.Restrictions.requiredItem) then
-        return false, 'need_item'
-    end
-    return true, nil
-end
+lib.callback.register('dps_lootpeds:finish', function(src, netId)
+    local job = pending[src]
+    if not job then return false end
 
--- Asked before the search starts, so the player is told why not. The loot event checks again: this is not the gate.
-lib.callback.register('dps-lootpeds:server:canLoot', function(source)
-    return allowedToLoot(source)
+    if job.netId ~= netId or GetGameTimer() - job.startedAt < (Config.Duration - 1) * 1000 then
+        close(src)
+        return false
+    end
+
+    local ped = job.ped
+    local mark = markFor(job.netId, ped)
+    local held = mark ~= nil and mark.heldBy == src and not mark.robbed
+        and DoesEntityExist(ped) and NetworkGetEntityFromNetworkId(job.netId) == ped
+        and alive(ped) and near(src, ped, FINISH_SLACK) and armed(src)
+
+    close(src, true)
+    if not held then return false, 'They got away' end
+
+    cooldownUntil[src] = GetGameTimer() + Config.Cooldown * 1000
+
+    if not exports.ox_inventory:CanCarryItem(src, 'money', job.amount)
+        or not exports.ox_inventory:AddItem(src, 'money', job.amount) then
+        return false, 'You cannot carry the cash'
+    end
+
+    return job.amount
 end)
 
--- ═══════════════════════════════════════════════════════
--- EVENTS
--- ═══════════════════════════════════════════════════════
-
----Handle loot request from client
--- The client only says "I searched this body". Everything else is the server's own view: the body exists, is an
--- NPC, is dead, is next to the player, was not searched before, and its loot table comes from its model.
-local lastLoot = {}   -- source -> GetGameTimer() of the last accepted search
-AddEventHandler('playerDropped', function() lastLoot[source] = nil end)
-
-RegisterNetEvent('dps-lootpeds:server:loot', function(netId)
-    local source = source
-    if not systemEnabled then return end
-    local P = Config.Proof
-    if type(netId) ~= 'number' or netId <= 0 then return end
-
-    local now = GetGameTimer()
-    if lastLoot[source] and now - lastLoot[source] < P.cooldownSeconds * 1000 then return end
-
-    local ped = NetworkGetEntityFromNetworkId(netId)
-    if not ped or ped == 0 or not DoesEntityExist(ped) then return end
-    if GetEntityType(ped) ~= 1 or IsPedAPlayer(ped) then return end
-    if blacklistHash[GetEntityModel(ped)] then return end
-    if P.requireDead and GetEntityHealth(ped) > P.deadHealth then return end
-    local me = GetPlayerPed(source)
-    if not me or me == 0 or #(GetEntityCoords(me) - GetEntityCoords(ped)) > P.reach then return end
-
-    if Entity(ped).state.isLooted then
-        Bridge.Notify(source, 'Already Looted', 'This body has already been searched', 'warning')
-        return
-    end
-    if not allowedToLoot(source) then return end
-    if Config.Restrictions.requireItem and Config.Restrictions.consumeItem
-        and not Bridge.RemoveItem(source, Config.Restrictions.requiredItem, 1) then return end
-
-    lastLoot[source] = now
-    Entity(ped).state:set('isLooted', true, true)   -- always marked, so one body is one search
-    generateLoot(source, categoryOfPed(ped), netId)
+RegisterNetEvent('dps_lootpeds:cancel', function()
+    close(source)
 end)
 
----Check if a player is authorized to toggle the system (ace-based)
----@param source number
----@return boolean
-local function isAuthorized(source)
-    -- switching looting on or off for the whole server is always staff only (Config.AdminOnly no longer opens it)
-    return IsPlayerAceAllowed(source, 'group.admin') or IsPlayerAceAllowed(source, 'command')
-end
+AddEventHandler('playerDropped', function()
+    local src = source
+    local job = pending[src]
 
----Enable looting system
-RegisterNetEvent('dps-lootpeds:server:enable', function()
-    local source = source
-    if not isAuthorized(source) then
-        Bridge.Debug('Unauthorized enable attempt by:', source)
-        return
-    end
+    close(src)
+    starting[src] = nil
+    cooldownUntil[src] = nil
 
-    systemEnabled = true
-    TriggerClientEvent('dps-lootpeds:client:enable', -1)
-    Bridge.Debug('System enabled by:', source)
-end)
-
----Disable looting system
-RegisterNetEvent('dps-lootpeds:server:disable', function()
-    local source = source
-    if not isAuthorized(source) then
-        Bridge.Debug('Unauthorized disable attempt by:', source)
-        return
-    end
-
-    systemEnabled = false
-    TriggerClientEvent('dps-lootpeds:client:disable', -1)
-    Bridge.Debug('System disabled by:', source)
-end)
-
--- ═══════════════════════════════════════════════════════
--- COMMANDS
--- ═══════════════════════════════════════════════════════
-
-lib.addCommand(Config.Commands.toggle, {
-    help = 'Toggle ped looting system (on/off)',
-    params = {
-        { name = 'state', type = 'string', help = 'on or off' }
-    },
-    restricted = 'group.admin'
-}, function(source, args)
-    local state = args.state and string.lower(args.state)
-
-    if state == 'on' then
-        systemEnabled = true
-        TriggerClientEvent('dps-lootpeds:client:enable', -1)
-        Bridge.Notify(source, 'Loot System', 'Ped looting ENABLED', 'success')
-    elseif state == 'off' then
-        systemEnabled = false
-        TriggerClientEvent('dps-lootpeds:client:disable', -1)
-        Bridge.Notify(source, 'Loot System', 'Ped looting DISABLED', 'inform')
-    else
-        Bridge.Notify(source, 'Usage', '/' .. Config.Commands.toggle .. ' [on/off]', 'error')
+    if job and DoesEntityExist(job.ped) and NetworkGetEntityFromNetworkId(job.netId) == job.ped then
+        FreezeEntityPosition(job.ped, false)
+        ClearPedTasks(job.ped)
     end
 end)
 
--- ═══════════════════════════════════════════════════════
--- INITIALIZATION
--- ═══════════════════════════════════════════════════════
+AddEventHandler('entityRemoved', function(entity)
+    local netId = netIdOf[entity]
+    if not netId then return end
 
-AddEventHandler('onResourceStart', function(resourceName)
-    if GetCurrentResourceName() ~= resourceName then return end
-
-    -- Sync state
-    if systemEnabled then
-        TriggerClientEvent('dps-lootpeds:client:enable', -1)
-    else
-        TriggerClientEvent('dps-lootpeds:client:disable', -1)
-    end
-
-    print('^2[dps-lootpeds]^7 v' .. GetResourceMetadata(GetCurrentResourceName(), 'version', 0) .. ' started')
-    print('^2[dps-lootpeds]^7 State Bags: ' .. (Config.UseStateBags and '^2ENABLED' or '^1DISABLED') .. '^7')
-    print('^2[dps-lootpeds]^7 System: ' .. (systemEnabled and '^2ENABLED' or '^1DISABLED') .. '^7')
+    netIdOf[entity] = nil
+    if marks[netId] and marks[netId].entity == entity then marks[netId] = nil end
 end)
 
-AddEventHandler('onResourceStop', function(resourceName)
-    if GetCurrentResourceName() ~= resourceName then return end
-    print('^2[dps-lootpeds]^7 Resource stopped')
-end)
+AddEventHandler('onResourceStop', function(resource)
+    if resource ~= GetCurrentResourceName() then return end
 
-
--- ═══════════════════════════════════════════════════════
--- WALLET (DPS 2026-09-27)
--- ox_inventory calls this export for the 'wallet' item:
---   'usingItem' before use (return false to cancel), 'usedItem' after the
---   wallet has been consumed. Cash and extras come from Config.Wallet.
--- ═══════════════════════════════════════════════════════
-
-exports('usewallet', function(event, item, inventory, slot, data)
-    if event ~= 'usedItem' then return end
-    local source = inventory and inventory.id
-    if type(source) ~= 'number' then return end
-    local w = Config.Wallet
-    if not w then return end
-
-    local cash
-    if w.fat and rollChance(w.fat.chance) then
-        cash = getRandomAmount(w.fat.min, w.fat.max)
-    else
-        cash = getRandomAmount(w.cash.min, w.cash.max)
-    end
-
-    if cash > 0 and Bridge.AddMoney(source, Config.Cash.Type, cash, 'wallet') then
-        Bridge.Notify(source, 'Wallet', ('$%d in cash'):format(cash), 'success')
-    end
-
-    for _, extra in ipairs(w.extras or {}) do
-        if rollChance(extra.chance) then
-            local amount = 1
-            if extra.amount then amount = getRandomAmount(extra.amount[1], extra.amount[2]) end
-            Bridge.AddItem(source, extra.item, amount)
+    for _, mark in pairs(marks) do
+        if mark.robbed and DoesEntityExist(mark.entity) then
+            Entity(mark.entity).state:set(STATE, nil, true)
         end
     end
 end)
